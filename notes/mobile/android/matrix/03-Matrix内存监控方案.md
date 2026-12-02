@@ -1,0 +1,572 @@
+# Matrix Android 内存监控方案详解
+
+> 腾讯微信开源的 APM 框架 Matrix，内存监控由两大模块组成：`matrix-resource-canary` 负责 **Activity / 对象泄漏检测**（弱引用监控 + Hprof dump + 引用链分析），`matrix-memory-canary` 负责 **内存用量监控**（后台 PSS 阈值告警）。本文基于源码逐层拆解「如何判定泄漏 → 如何无卡顿 dump → 如何从几 GB 的 Hprof 里抠出泄漏引用链 → 如何修复」的完整链路，重点剖析 `fork` 子进程 dump（Copy-on-Write）与 `HprofBufferShrinker` 裁剪这两个最硬核的工程点。
+
+## 目录
+
+- [一、定位与整体架构](#一定位与整体架构)
+- [二、泄漏检测核心：ActivityRefWatcher 弱引用监控](#二泄漏检测核心activityrefwatcher-弱引用监控)
+  - [2.1 ResourcePlugin：插件入口与主动修复](#21-resourceplugin插件入口与主动修复)
+  - [2.2 弱引用判定：销毁 → GC → 多次确认](#22-弱引用判定销毁--gc--多次确认)
+  - [2.3 关键字段与去重 key](#23-关键字段与去重-key)
+- [三、Hprof dump 策略：七种 DumpMode](#三hprof-dump-策略七种-dumpmode)
+  - [3.1 主进程 dump：Debug.dumpHprofData](#31-主进程-dumpdebugdumphprofdata)
+  - [3.2 fork 子进程 dump：Copy-on-Write 无卡顿](#32-fork-子进程-dumpcopy-on-write-无卡顿)
+  - [3.3 七种 DumpMode 对比](#33-七种-dumpmode-对比)
+- [四、Hprof 分析：找到泄漏引用链](#四hprof-分析找到泄漏引用链)
+  - [4.1 ActivityLeakAnalyzer：锚点定位](#41-activityleakanalyzer锚点定位)
+  - [4.2 ShortestPathFinder：BFS 最短路径](#42-shortestpathfinderbfs-最短路径)
+  - [4.3 ExcludedRefs：排除系统已知泄漏](#43-excludedrefs排除系统已知泄漏)
+- [五、Hprof 裁剪：HprofBufferShrinker](#五hprof-裁剪hprofbuffershrinker)
+- [六、泄漏后处理：ActivityLeakFixer](#六泄漏后处理activityleakfixer)
+- [七、内存用量监控：matrix-memory-canary](#七内存用量监控matrix-memory-canary)
+- [八、上报链路](#八上报链路)
+- [附：高频速记](#附高频速记)
+
+---
+
+## 一、定位与整体架构
+
+Matrix 内存监控分两个维度，解决两类完全不同的问题：
+
+| 维度 | 模块 | 解决的问题 | 核心技术 |
+| --- | --- | --- | --- |
+| 泄漏检测 | `matrix-resource-canary` | Activity/对象无法被 GC 回收 | 弱引用监控 + Hprof dump + 引用链分析 |
+| 用量监控 | `matrix-memory-canary` | 进程/应用内存占用超标 | 后台 PSS 阈值告警 |
+
+其中 `matrix-resource-canary` 是主体（移植自 LeakCanary，但做了大量工程化改造），由 4 个子模块组成：
+
+| 子模块 | 职责 |
+| --- | --- |
+| `matrix-resource-canary-android` | Android 侧运行时：监控 + dump + 裁剪 + 修复 |
+| `matrix-resource-canary-analyzer` | Hprof 分析器：找泄漏引用链（复用 `com.squareup.haha.perflib`） |
+| `matrix-resource-canary-common` | 公共工具 |
+| `matrix-resource-canary-analyzer-cli` | 命令行分析器 |
+
+![Matrix 内存监控整体架构](images/matrix-memory-overview.png)
+
+完整链路可概括为「五步」：
+
+```
+Activity 销毁 → 弱引用监控 + 主动 GC 判定泄漏 → 按策略 dump Hprof → 裁剪 Hprof → 分析最短引用链 → 上报 + 修复
+```
+
+从源码看，`ActivityRefWatcher`（监控）、`BaseLeakProcessor` 的七个子类（dump 策略）、`ActivityLeakAnalyzer` + `ShortestPathFinder`（分析）、`HprofBufferShrinker`（裁剪）、`ActivityLeakFixer`（修复）各司其职，下面逐层拆解。
+
+---
+
+## 二、泄漏检测核心：ActivityRefWatcher 弱引用监控
+
+### 2.1 ResourcePlugin：插件入口与主动修复
+
+`ResourcePlugin` 继承 Matrix 的 `Plugin`，`init` 时创建 `ActivityRefWatcher`，`start` 时启动监控。API < 14（ICS）直接标记 `unSupportPlugin`：
+
+```java
+public void init(Application app, PluginListener listener) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.ICE_CREAM_SANDWICH) {
+        unSupportPlugin();   // API < 14 不支持
+        return;
+    }
+    mWatcher = new ActivityRefWatcher(app, this);
+}
+```
+
+它还提供一个**独立的主动修复入口** `activityLeakFixer`，注册 `ActivityLifecycleCallbacks`，在每次 `onActivityDestroyed` 时就地清理三类已知泄漏（详见第六章），与"检测-分析"链路解耦，即使不开启 dump 也能单独使用：
+
+```java
+public static void activityLeakFixer(Application application) {
+    application.registerActivityLifecycleCallbacks(new EmptyActivityLifecycleCallbacks() {
+        @Override public void onActivityDestroyed(Activity activity) {
+            ActivityLeakFixer.fixInputMethodManagerLeak(activity);
+            ActivityLeakFixer.unbindDrawables(activity);
+            ActivityLeakFixer.fixViewLocationHolderLeakApi28(activity);
+        }
+    });
+}
+```
+
+### 2.2 弱引用判定：销毁 → GC → 多次确认
+
+`ActivityRefWatcher` 是泄漏检测的核心，核心思路与 LeakCanary 一致：**用一个 `WeakReference` 指向销毁的 Activity，主动触发 GC 后，弱引用还在说明对象没被回收，即疑似泄漏**。
+
+![弱引用监控判定链路](images/matrix-memory-refwatcher.png)
+
+第一步，`onActivityDestroyed` 时把销毁的 Activity 包装进队列：
+
+```java
+private final Application.ActivityLifecycleCallbacks mRemovedActivityMonitor = new EmptyActivityLifecycleCallbacks() {
+    @Override public void onActivityDestroyed(Activity activity) {
+        pushDestroyedActivityInfo(activity);
+        mHandler.postDelayed(() -> triggerGc(), 2000);   // 2s 后主动 GC 一次
+    }
+};
+```
+
+第二步，后台线程 `mScanDestroyedActivitiesTask`（`RetryableTask`）循环扫描队列，做「GC + 多次确认」：
+
+```java
+public Status execute() {
+    if (mDestroyedActivityInfos.isEmpty()) {
+        synchronized (mDestroyedActivityInfos) { mDestroyedActivityInfos.wait(); }  // 空队列休眠省电
+        return Status.RETRY;
+    }
+    if (Debug.isDebuggerConnected() && !config.getDetectDebugger()) {
+        return Status.RETRY;   // debugger 连接会产生假泄漏，先不检测
+    }
+    triggerGc();
+
+    while (infoIt.hasNext()) {
+        DestroyedActivityInfo info = infoIt.next();
+        if (isPublished(info.mActivityName)) { infoIt.remove(); continue; }  // 已上报过
+        triggerGc();
+        if (info.mActivityRef.get() == null) {
+            infoIt.remove();   // 弱引用被清空 → 已被回收，非泄漏
+            continue;
+        }
+        ++info.mDetectedCount;
+        if (info.mDetectedCount < mMaxRedetectTimes && !config.getDetectDebugger()) {
+            triggerGc();      // 还没到确认阈值，再 GC 等下次
+            continue;
+        }
+        // 达到阈值（默认 10 次）→ 疑似泄漏，交给 processor 处理
+        if (mLeakProcessor.process(info)) { infoIt.remove(); }
+    }
+    return Status.RETRY;
+}
+```
+
+判定的精妙之处在于**「多次 GC + 多次确认」**：
+
+| 环节 | 作用 | 源码依据 |
+| --- | --- | --- |
+| `Debug.isDebuggerConnected()` | debugger 会让对象存活，产生假泄漏 | 直接跳过检测 |
+| `triggerGc()` | 主动 `Runtime.gc()` + `sleep(100)` + `runFinalization()` | 确保 GC 真的执行 |
+| `mActivityRef.get() == null` | 弱引用被清空 = 对象已被回收 | 立即移除，非泄漏 |
+| `mDetectedCount < 10` | 系统可能"忽略"本次 GC，需多次确认 | 默认 `mMaxRedetectTimes = 10` |
+| `isPublished` | 同 Activity 已上报过不再重复 | 去重 |
+
+`triggerGc` 本身也很讲究——主动触发多次 GC 并 `runFinalization`，尽量消除"GC 没来得及跑"的误判：
+
+```java
+public void triggerGc() {
+    Runtime.getRuntime().gc();
+    try { Thread.sleep(100); } catch (InterruptedException e) {}
+    Runtime.getRuntime().runFinalization();
+}
+```
+
+> 前后台扫描间隔不同（`ResourceConfig` 可配）：前台默认 **1 分钟**、后台默认 **20 分钟**，后台大幅降低扫描频率以省电，源码里 `onForeground` 会动态切换 `mDetectExecutor` 的延迟。
+
+### 2.3 关键字段与去重 key
+
+每个销毁的 Activity 被包装成 `DestroyedActivityInfo`，这是贯穿"监控 → 分析"全链路的**锚点对象**：
+
+```java
+public class DestroyedActivityInfo {
+    public final String mKey;                      // 唯一 key，用于在 Hprof 里定位
+    public final String mActivityName;             // Activity 类名
+    public final WeakReference<Activity> mActivityRef;  // 弱引用，指向销毁的 Activity
+    public int mDetectedCount = 0;                 // 已被检测次数
+}
+```
+
+key 的生成在 `pushDestroyedActivityInfo`：
+
+```java
+key = "MATRIX_RESCANARY_REFKEY_" + activityName + "@" + activity.hashCode()
+      + "_" + Long.toHexString(uuid.getMostSignificantBits()) + Long.toHexString(uuid.getLeastSignificantBits());
+```
+
+> **关键易错点**：`DestroyedActivityInfo` 的类名和字段名是硬编码在分析器里的（`ActivityLeakAnalyzer.DESTROYED_ACTIVITY_INFO_CLASSNAME` 等），源码注释明确警告——**改类名/字段名必须同步改分析器**。因为 dump 出的 Hprof 里要按这个名字和 `mKey` 字段去反查泄漏 Activity，这是"监控阶段"和"分析阶段"之间的隐形契约。
+
+---
+
+## 三、Hprof dump 策略：七种 DumpMode
+
+判定为疑似泄漏后，`mLeakProcessor.process(info)` 决定如何 dump。`ResourceConfig.DumpMode` 定义了 7 种策略，由 `ComponentFactory.createLeakProcess` 分发到不同 processor：
+
+```java
+switch (dumpMode) {
+    case AUTO_DUMP:          return new AutoDumpProcessor(watcher);
+    case MANUAL_DUMP:        return new ManualDumpProcessor(watcher, config.getTargetActivity());
+    case SILENCE_ANALYSE:    return new SilenceAnalyseProcessor(watcher);
+    case FORK_DUMP:          return new ForkDumpProcessor(watcher);
+    case FORK_ANALYSE:       return new NativeForkAnalyzeProcessor(watcher);
+    case LAZY_FORK_ANALYZE:  return new LazyForkAnalyzeProcessor(watcher);
+    case NO_DUMP: default:   return new NoDumpProcessor(watcher);
+}
+```
+
+7 种策略的核心差异，其实是「**在哪个进程 dump / 什么时候分析 / 是否卡顿**」的权衡。
+
+### 3.1 主进程 dump：Debug.dumpHprofData
+
+`AUTO_DUMP`、`MANUAL_DUMP`、`SILENCE_ANALYSE` 都走主进程的 `AndroidHeapDumper.dumpHeap`，底层是 Android 官方 API `Debug.dumpHprofData`：
+
+```java
+public File dumpHeap(boolean isShowToast) {
+    File hprofFile = HprofFileManager.INSTANCE.prepareHprofFile("", false);
+    if (hprofDir.getFreeSpace() < 1.5 * 1024 * 1024 * 1024) return null;  // 磁盘 < 1.5G 拒绝
+    if (isShowToast) { /* 弹 Toast 提示，等 5s */ }
+    Debug.dumpHprofData(hprofFile.getAbsolutePath());   // 关键：会 suspend ART 运行时
+    return hprofFile;
+}
+```
+
+**`Debug.dumpHprofData` 的代价**：它会暂停整个 ART 运行时（suspend 所有线程），把堆写盘，期间主线程完全卡死，几 GB 的堆可能要卡数秒——这就是 Matrix 引入 fork dump 的动机。
+
+### 3.2 fork 子进程 dump：Copy-on-Write 无卡顿
+
+`FORK_DUMP` / `FORK_ANALYSE` / `LAZY_FORK_ANALYZE` 走 `MemoryUtil`（native 库 `matrix_mem_util`），思路来自 **KOOM**，核心是利用 Linux 的 **Copy-on-Write**：
+
+![fork 子进程 dump 机制](images/matrix-memory-forkdump.png)
+
+native 层 `fork_task` 是关键：
+
+```cpp
+static int fork_task(const char *task_name, unsigned int timeout) {
+    auto *thread = current_thread();
+    suspend_runtime(thread);          // ① 暂停 ART 运行时，让堆处于一致快照
+    int pid = fork();                  // ② fork：子进程 Copy-on-Write 共享父进程内存页
+    if (pid == 0) {
+        task_process = true;
+        if (timeout != 0) alarm(timeout);   // ③ 子进程超时自杀
+        prctl(PR_SET_NAME, task_name);
+    } else {
+        resume_runtime(thread);        // ④ 父进程立即恢复，几乎不卡顿
+    }
+    return pid;
+}
+```
+
+逐步拆解这套机制为什么能"无卡顿 dump"：
+
+| 步骤 | 动作 | 意义 |
+| --- | --- | --- |
+| ① `suspend_runtime` | 暂停 ART 运行时 | 让堆进入一致状态（此时所有线程已停） |
+| ② `fork()` | 复制进程 | 子进程通过 Copy-on-Write **共享父进程的内存页**，相当于拿到一份"冻结"的堆快照，fork 本身只复制页表、极快 |
+| ③ `alarm(timeout)` | 子进程超时自杀 | 防止子进程卡死变成僵尸 |
+| ④ `resume_runtime` | 父进程恢复 | **父进程只 suspend 了 fork 这一瞬间**，dump 交给子进程异步做 |
+
+对比两种 dump：
+
+| 对比项 | `Debug.dumpHprofData` | fork 子进程 dump |
+| --- | --- | --- |
+| 卡顿 | 全 dump 期间 suspend 主线程（可能数秒） | 只 suspend fork 一瞬间（毫秒级） |
+| 内存 | 无额外开销 | 子进程 Copy-on-Write，父进程多一份页表 |
+| 产物 | 直接写文件 | 子进程写文件，父进程 `waitpid` 等待 |
+| 限制 | 无 | 仅 API ≤ 31 支持（`FORK_DUMP_SUPPORTED_API_GUARD`） |
+
+`MemoryUtil` 暴露三个 JNI 接口，对应不同 processor 的组合需求：
+
+```kotlin
+fun dump(hprofPath, timeout): Boolean          // fork 子进程只 dump（对应 FORK_DUMP）
+fun analyze(hprofPath, refKey, timeout): ActivityLeakResult   // fork 子进程只分析
+fun dumpAndAnalyze(hprofPath, refKey, timeout): ActivityLeakResult  // fork 子进程 dump+分析（对应 FORK_ANALYSE）
+```
+
+fork 后父子进程是隔离的，无法直接共享内存变量，因此**通过文件通信**：子进程用 `update_task_state` / `update_task_error` 把执行状态和错误写到磁盘文件，父进程 `waitTask(pid)`（native `waitpid`）等待退出后读回状态；分析结果则序列化到 result 文件，父进程再 `deserialize`。
+
+> **边界点**：`FORK_DUMP_SUPPORTED_API_GUARD = 31`（Android 12/S）。API > 31 时 fork dump 不再可靠（Android 12 之后 Google 对 `Debug.dumpHprofData` 和 fork 的限制变化），`ForkDumpProcessor.process` 会先 `publishIssue(LEAK_FOUND, NO_DUMP, ...)` 上报"疑似泄漏但没 dump"，再因 API 不支持直接 `return false`。
+
+### 3.3 七种 DumpMode 对比
+
+| DumpMode | Processor | dump 方式 | 分析时机 | 用户感知 | 适用场景 |
+| --- | --- | --- | --- | --- | --- |
+| NO_DUMP | NoDumpProcessor | 不 dump | 不分析 | 无 | 只上报"疑似泄漏" |
+| AUTO_DUMP | AutoDumpProcessor | 主进程 `Debug` | 裁剪后交分析器 | Toast + 卡顿 | 测试包 |
+| MANUAL_DUMP | ManualDumpProcessor | 主进程 `Debug` | 立即分析 | 通知栏提示 | 日常开发 |
+| SILENCE_ANALYSE | SilenceAnalyseProcessor | 主进程 `Debug` | **息屏后**分析 | 无（静默） | 线上静默 |
+| FORK_DUMP | ForkDumpProcessor | fork 子进程 | 裁剪后交分析器 | 几乎无 | 线上 |
+| FORK_ANALYSE | NativeForkAnalyzeProcessor | fork 子进程 | fork 内立即分析 | 几乎无 | 线上 |
+| LAZY_FORK_ANALYZE | LazyForkAnalyzeProcessor | fork 子进程 | **息屏后**分析 | 几乎无 | 线上省电 |
+
+> **易错点**：`ForkAnalyseProcessor` 这个类虽然存在于 `processor/` 包下，但**并未被 `ComponentFactory` 使用**（`FORK_ANALYSE` 走的是 `NativeForkAnalyzeProcessor`）。它是 fork dump 早期版本的遗留，阅读源码时别被误导。`LazyForkAnalyzeProcessor` 和 `SilenceAnalyseProcessor` 的"息屏后分析"是通过注册 `ACTION_SCREEN_OFF` 广播，把耗时的分析推迟到用户不感知的时机，避免前台卡顿。
+
+---
+
+## 四、Hprof 分析：找到泄漏引用链
+
+dump 出 Hprof 后，关键是从"几 GB 的堆对象图"里，找出"GC Roots → 泄漏 Activity"的**最短强引用路径**，这才是开发者真正需要的东西。
+
+### 4.1 ActivityLeakAnalyzer：锚点定位
+
+`ActivityLeakAnalyzer` 不直接找 Activity，而是先找**锚点对象 `DestroyedActivityInfo`**：
+
+```java
+private ActivityLeakResult checkForLeak(HeapSnapshot heapSnapshot, String refKey) {
+    Snapshot snapshot = heapSnapshot.getSnapshot();
+    Instance leakingRef = findLeakingReference(refKey, snapshot);  // ① 锚点定位
+    if (leakingRef == null) return ActivityLeakResult.noLeak(...); // 弱引用已被清空 → 假泄漏
+    return findLeakTrace(analysisStartNanoTime, snapshot, leakingRef);  // ② 找引用链
+}
+```
+
+`findLeakingReference` 的定位逻辑：
+
+```java
+private Instance findLeakingReference(String key, Snapshot snapshot) {
+    ClassObj infoClass = snapshot.findClass("com.tencent.matrix.resource.analyzer.model.DestroyedActivityInfo");
+    for (Instance infoInstance : infoClass.getInstancesList()) {
+        String keyCandidate = asString(fieldValue(values, "mKey"));
+        if (keyCandidate.equals(key)) {                    // ① 按 mKey 匹配
+            Instance weakRefObj = fieldValue(values, "mActivityRef");   // ② 取 WeakReference
+            return fieldValue(classInstanceValues(weakRefObj), "referent");  // ③ 取 referent = 泄漏 Activity
+        }
+    }
+    throw new IllegalStateException("Could not find weak reference with key " + key);
+}
+```
+
+**为什么能用这个锚点**：dump 时，`DestroyedActivityInfo` 对象本身还在内存里（它在 `ActivityRefWatcher` 的 `mDestroyedActivityInfos` 队列中被强引用），而它的 `mActivityRef`（弱引用）若 `referent` 仍指向 Activity，就说明这个 Activity 泄漏了。于是「按 `mKey` 在 Hprof 里找到 `DestroyedActivityInfo` → 取 `mActivityRef.referent`」就精准定位到了泄漏的 Activity 实例。
+
+> 若 `leakingRef == null`，说明在"判定泄漏"和"真正 dump"之间，Activity 恰好被 GC 回收了——这是**假泄漏**（false alarm），直接 `noLeak` 返回。
+
+### 4.2 ShortestPathFinder：BFS 最短路径
+
+拿到泄漏 Activity 后，`ShortestPathFinder` 用 **BFS（广度优先搜索）** 从 GC Roots 出发，找第一条到达它的强引用路径——因为 BFS 按层扩展，找到的第一条天然就是最短路径：
+
+```java
+public Map<Instance, Result> findPath(Snapshot snapshot, Collection<Instance> targetReferences) {
+    clearState();
+    enqueueGcRoots(snapshot);          // ① 从所有 GC Roots 出发
+
+    while (!toVisitQueue.isEmpty() || !toVisitIfNoPathQueue.isEmpty()) {
+        ReferenceNode node = toVisitQueue.isEmpty() ? toVisitIfNoPathQueue.poll() : toVisitQueue.poll();
+        if (targetRefSet.contains(node.instance)) {   // ② 命中目标 → 结束
+            results.put(node.instance, new Result(node, node.exclusion != null));
+            ...
+        }
+        if (checkSeen(node)) continue;               // ③ 去重
+        // ④ 按节点类型遍历引用
+        if (node.instance instanceof RootObj) visitRootObj(node);
+        else if (node.instance instanceof ClassObj) visitClassObj(node);          // 静态字段
+        else if (node.instance instanceof ClassInstance) visitClassInstance(node); // 实例字段
+        else if (node.instance instanceof ArrayInstance) visitArrayInstance(node); // 数组元素
+    }
+    return results;
+}
+```
+
+它用**两个队列**实现"先排除已知泄漏、找不到再放宽"的策略：
+
+| 队列 | 含义 | 作用 |
+| --- | --- | --- |
+| `toVisitQueue` | 不含排除项的节点 | 优先遍历，找到的路径更"可信" |
+| `toVisitIfNoPathQueue` | 带排除项的节点（`exclusion != null`） | 只在主队列找不到时兜底，保证总能出结果 |
+
+`enqueue` 里做了多层剪枝，避免遍历爆炸：
+
+```java
+private void enqueue(...) {
+    if (child == null) return;
+    if (isPrimitiveOrWrapperArray(child) || isPrimitiveWrapper(child)) return;  // 跳过原始类型/包装类
+    if (toVisitSet.contains(child) || visitedSet.contains(child)) return;       // 去重
+    if (canIgnoreStrings && isString(child)) return;                            // 忽略 String
+    ...
+}
+```
+
+找到路径后 `buildReferenceChain` 从泄漏对象一路回溯 `parent` 到 GC Root，构建出人类可读的引用链（形如 `→ mContext → Activity`），每个节点带上引用类型（`INSTANCE_FIELD` / `STATIC_FIELD` / `ARRAY_ENTRY` / `LOCAL`）和持有者类型（`CLASS` / `ARRAY` / `OBJECT` / `THREAD`）。
+
+### 4.3 ExcludedRefs：排除系统已知泄漏
+
+很多"泄漏"其实是 Android 系统自身的 bug（如 `InputMethodManager.mCurRootView`、`AudioManager` 等持有 Activity），上报它们毫无价值。`ExcludedRefs` 维护一组排除规则：
+
+```java
+final ExcludedRefs excludedRefs = AndroidExcludedRefs.createAppDefaults(Build.VERSION.SDK_INT, manufacture).build();
+```
+
+规则按四个维度匹配（`ShortestPathFinder` 遍历时命中即"标记但不阻断"）：
+
+| 维度 | 匹配目标 | 示例 |
+| --- | --- | --- |
+| `classNames` | 类名 | `android.view.inputmethod.InputMethodManager` |
+| `fieldNameByClassName` | 类.字段 | `InputMethodManager.mCurRootView` |
+| `staticFieldNameByClassName` | 类.静态字段 | 某些静态 holder |
+| `threadNames` | 线程名 | 某些系统线程的局部变量 |
+
+`Exclusion.alwaysExclude` 决定行为：`alwaysExclude = true` 的引用直接被跳过（不走该分支）；`false` 的进入 `toVisitIfNoPathQueue` 作为备选——**只有当真正找不到无排除路径时，才会把"已知泄漏"路径兜底返回**，并通过 `Result.excludingKnown` 标记出来。这样既排除了系统噪音，又不会因为排除规则太激进而漏报真实泄漏。
+
+![Hprof 分析链路](images/matrix-memory-analyze.png)
+
+---
+
+## 五、Hprof 裁剪：HprofBufferShrinker
+
+一个 Hprof 动辄几百 MB，直接上传/分析都不可行。`HprofBufferShrinker` 的核心洞察是：**分析泄漏引用链只需要"对象图"（引用关系 + 类名 + 字段名），不需要 Bitmap 的像素数据**。而 Android 应用里，Hprof 体积的大头正是 Bitmap 的像素数组（`byte[]`）。
+
+`shrink` 通过**三遍扫描**完成裁剪：
+
+```java
+public void shrink(File hprofIn, File hprofOut) throws IOException {
+    HprofReader reader = new HprofReader(new BufferedInputStream(is));
+    reader.accept(new HprofInfoCollectVisitor());      // 第 1 遍：收集类/字段 ID
+    is.getChannel().position(0);
+    reader.accept(new HprofKeptBufferCollectVisitor()); // 第 2 遍：收集要保留的 buffer
+    is.getChannel().position(0);
+    reader.accept(new HprofBufferShrinkVisitor(new HprofWriter(os))); // 第 3 遍：写回裁剪结果
+}
+```
+
+| 遍 | Visitor | 做什么 |
+| --- | --- | --- |
+| 1 | `HprofInfoCollectVisitor` | 找出 `Bitmap` 类、`mBuffer`/`mRecycled` 字段、`String` 类、`value` 字段的 ID |
+| 2 | `HprofKeptBufferCollectVisitor` | 遍历所有 Bitmap 实例，收集"未回收"的 buffer ID；遍历 String 收集 value ID；所有 primitive array 的数据存 map，最后用 **MD5 去重**（相同内容的 Bitmap 只保留一份） |
+| 3 | `HprofBufferShrinkVisitor` | 写回：**丢弃非 Bitmap 的 buffer、丢弃重复的 Bitmap buffer、保留 String 的 value** |
+
+第 2 遍末尾的 MD5 去重逻辑：
+
+```java
+public void visitEnd() {
+    for (Map.Entry<ID, byte[]> idDataPair : idDataSet) {
+        if (!mBmpBufferIds.contains(bufferId)) continue;   // 非 Bitmap buffer 丢弃
+        String buffMd5 = DigestUtil.getMD5String(elementData);
+        if (mergedBufferId == null) duplicateBufferFilterMap.put(buffMd5, bufferId);
+        else mBmpBufferIdToDeduplicatedIdMap.put(bufferId, mergedBufferId);  // 重复 → 指向首个
+    }
+    mBufferIdToElementDataMap.clear();   // 释放大内存
+}
+```
+
+第 3 遍写回时，`visitHeapDumpPrimitiveArray` 只保留「去重后首次出现的 Bitmap buffer」和「String 的 value」；重复的 Bitmap 通过 `modifyIdInBuffer` 把 `mBuffer` 字段的引用改写为去重后的 ID，保证对象图不破。
+
+> **为什么保留 String 的 value**：引用链分析需要还原字段名、类名（都是 String），所以 String 的字符数据必须保留。**为什么可以丢弃 Bitmap 像素**：分析引用链根本不需要像素内容，只需知道"这个对象是 Bitmap"即可。这就是裁剪后体积从几百 MB 缩到几 MB 的原理。
+
+![Hprof 裁剪机制](images/matrix-memory-shrink.png)
+
+裁剪后（`AUTO_DUMP` / `FORK_DUMP` 路径），`CanaryWorkerService` 把 `result.info`（含 `sdkVersion`、`manufacturer`、`leakedActivityKey`、`hprofEntry` 等元信息）和裁剪后的 hprof 打包成 zip，再交 `CanaryResultService` 上报。
+
+---
+
+## 六、泄漏后处理：ActivityLeakFixer
+
+除了"检测 + 分析"，Matrix 还提供"**主动修复**"——在 Activity 销毁时就地切断已知的泄漏引用，从源头减少泄漏。`ActivityLeakFixer` 覆盖了四类高频系统泄漏：
+
+| 修复方法 | 修复的泄漏 | 原理 |
+| --- | --- | --- |
+| `fixInputMethodManagerLeak` | `InputMethodManager` 持有 View 导致 Activity 无法回收 | 反射清空 `mCurRootView` / `mServedView` / `mNextServedView` |
+| `fixViewLocationHolderLeakApi28` | Android P 的 `ViewLocationHolder.mRoot` 静态池 | 用 32 个 dummy View 填充静态池（规避反射限制） |
+| `unbindDrawables` | Drawable 的 `callback` 反引用 Activity | 递归解绑 Drawable + 清空各类控件的监听/背景 |
+| `fixTextWatcherLeak` | `EditText` 的 `mListeners` 持有 TextWatcher | 反射清空 `TextView.mListeners` |
+
+其中 `fixInputMethodManagerLeak` 最典型，逐字段判断"是不是指向我"再切断：
+
+```java
+public static void fixInputMethodManagerLeak(Context destContext) {
+    InputMethodManager imm = (InputMethodManager) destContext.getSystemService(Context.INPUT_METHOD_SERVICE);
+    String[] viewFieldNames = {"mCurRootView", "mServedView", "mNextServedView"};
+    for (String name : viewFieldNames) {
+        Field f = imm.getClass().getDeclaredField(name);
+        f.setAccessible(true);
+        Object obj = f.get(imm);
+        if (obj instanceof View && ((View) obj).getContext() == destContext) {
+            f.set(imm, null);   // 断开 GC 路径
+        }
+    }
+}
+```
+
+`unbindDrawables` 则是递归遍历整棵 View 树，对每个控件类型做针对性 recycle（清 listener、清 background、清 adapter、清 Drawable 的 callback），`recycleViewGroup` 里再递归处理子 View。这套"防御性清理"能显著减少日常泄漏，但代价是 Activity 销毁时的额外开销（源码里注释了 `cleanContextOfView` 因可能 crash 被注释掉）。
+
+---
+
+## 七、内存用量监控：matrix-memory-canary
+
+与 resource-canary 的"找泄漏对象"不同，`matrix-memory-canary` 监控的是"**内存用量是否超标**"，在**后台**（staged/deep background）定时采样，超阈值告警：
+
+```kotlin
+class ProcessBgMemoryMonitorConfig(
+    val checkInterval: Long = 3 分钟,
+    javaThresholdByte: Long = 250 * 1024 * 1024L,   // java 堆 250MB
+    nativeThresholdByte: Long = 500 * 1024 * 1024L, // native 500MB
+    amsPssThresholdK: Long = 1024 * 1024,           // amsPss 1GB
+    debugPssThresholdK: Long = 1024 * 1024,         // debugPss 1GB
+    checkTimes: Int = 3,                             // 连续 3 次
+)
+```
+
+核心是 `Threshold.check` 的**连续 N 次去抖**设计——瞬时波动不告警，连续超阈值才上报：
+
+```kotlin
+internal fun check(size: Long, cb: () -> Unit): Boolean {
+    val over = size > this.size
+    if (over && ++check == checkTimes) {
+        cb.invoke()          // 连续 checkTimes 次超阈值 → 才回调
+    } else if (!over) {
+        check = 0            // 一旦回落，计数清零
+    }
+    return over
+}
+```
+
+三个 monitor 分工：
+
+| Monitor | 监控对象 | 触发条件 |
+| --- | --- | --- |
+| `ProcessBgMemoryMonitor` | 本进程 java/native/debugPss/amsPss | 进程进入后台后每 3 分钟检查 |
+| `AppBgSumPssMonitor` | **所有进程** PSS 总和 | app 进入后台（仅 supervisor 进程执行） |
+| `TrimMemoryNotifier` | 系统 `onTrimMemory` | 转发 trim 事件 |
+
+`ProcessBgMemoryMonitor.check` 一次采样四维指标（java/native/debugPss/amsPss），任一连续超阈值即 `callback(memInfo)` 上报：
+
+```kotlin
+private fun check() {
+    val memInfo = MemInfo.getCurrentProcessFullMemInfo()
+    arrayOf(
+        "java" to javaThresholdByte.check(memInfo.javaMemInfo.usedByte) { shouldCallback = true },
+        "native" to nativeThresholdByte.check(memInfo.nativeMemInfo.usedByte) { shouldCallback = true },
+        "debugPss" to debugPssThresholdK.check(memInfo.debugPssInfo.totalPssK) { shouldCallback = true },
+        "amsPss" to amsPssThresholdK.check(memInfo.amsPssInfo.totalPssK) { shouldCallback = true },
+    )
+}
+```
+
+> 与 resource-canary 定位互补：一个回答「**哪个 Activity 泄漏了、引用链是什么**」，一个回答「**这个进程/应用内存是不是快爆了**」。两者都只在前台轻量、后台低频/静默，符合线上可用的原则。
+
+---
+
+## 八、上报链路
+
+`BaseLeakProcessor.publishIssue` 是统一的泄漏上报入口，把泄漏信息组装成 `Issue` 交给 `ResourcePlugin.onDetectIssue`：
+
+```java
+final protected void publishIssue(int issueType, DumpMode dumpMode, String activity, String refKey, String detail, String cost, int retryCount, String hprofPath) {
+    Issue issue = new Issue(issueType);
+    JSONObject content = new JSONObject();
+    content.put(ISSUE_DUMP_MODE, dumpMode.name());
+    content.put(ISSUE_ACTIVITY_NAME, activity);
+    content.put(ISSUE_REF_KEY, refKey);        // 泄漏 Activity 的 key
+    content.put(ISSUE_LEAK_DETAIL, detail);    // 引用链文本
+    content.put(ISSUE_COST_MILLIS, cost);
+    content.put(ISSUE_HPROF_PATH, hprofPath);
+    issue.setContent(content);
+    getWatcher().getResourcePlugin().onDetectIssue(issue);   // 汇入 Matrix 统一上报
+}
+```
+
+Issue 类型（`SharePluginInfo.IssueType`）覆盖了全链路各环节：
+
+| 类型 | 含义 |
+| --- | --- |
+| `LEAK_FOUND` | 找到泄漏（含引用链） |
+| `ERR_FILE_NOT_FOUND` | Hprof 文件创建失败 |
+| `ERR_UNSUPPORTED_API` | fork dump 不支持的 API |
+| `ERR_ANALYSE_OOM` | 分析过程 OOM |
+| `ERR_EXCEPTION` | 其他异常 |
+
+`AUTO_DUMP` / `FORK_DUMP` 路径还要经过 `CanaryWorkerService`（`MatrixJobIntentService`）异步完成"裁剪 + 打包 + 上报"，避免在主线程/监控线程做重活。
+
+---
+
+## 附：高频速记
+
+- **两大模块**：`matrix-resource-canary`（泄漏检测，主体）+ `matrix-memory-canary`（用量监控）。
+- **判定泄漏**：`ActivityRefWatcher` 用 `WeakReference` 指向销毁的 Activity，`triggerGc` 后弱引用仍在 → 疑似泄漏；`Debug.isDebuggerConnected()` 时跳过；默认最多重检测 **10 次**确认。
+- **锚点契约**：`DestroyedActivityInfo` 的类名 + `mKey`/`mActivityRef` 字段名硬编码在分析器里，改名字必须同步。
+- **七种 DumpMode**：NO_DUMP / AUTO_DUMP / MANUAL_DUMP / SILENCE_ANALYSE / FORK_DUMP / FORK_ANALYSE(NativeForkAnalyzeProcessor) / LAZY_FORK_ANALYZE。
+- **fork dump 精髓**：`suspend_runtime` → `fork`（Copy-on-Write）→ 父进程 `resume_runtime`，子进程异步 dump，父子通过文件通信；仅 API ≤ 31 支持。
+- **分析引用链**：`ActivityLeakAnalyzer` 按 `mKey` 定位 `DestroyedActivityInfo` → 取 `mActivityRef.referent` 得泄漏 Activity；`ShortestPathFinder` BFS 从 GC Roots 找最短强引用路径，双队列实现"先排除已知泄漏、找不到再放宽"。
+- **裁剪 Hprof**：`HprofBufferShrinker` 三遍扫描，丢弃非 Bitmap buffer + MD5 去重 Bitmap + 保留 String value，体积从几百 MB 缩到几 MB。
+- **修复**：`ActivityLeakFixer` 清 InputMethodManager / ViewLocationHolder / unbindDrawables / TextWatcher 四类系统泄漏。
+- **关键类**：`ResourcePlugin`（装配）→ `ActivityRefWatcher`（监控）→ `BaseLeakProcessor` 七子类（dump 策略）→ `ActivityLeakAnalyzer` + `ShortestPathFinder`（分析）→ `HprofBufferShrinker`（裁剪）→ `ActivityLeakFixer`（修复）。
