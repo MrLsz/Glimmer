@@ -691,6 +691,73 @@ public static int[] getProcessPriority(int pid) {
 
 > 注意 `DEFAULT_ANR_INVALID = 6s`：如果 `AnrHandleTask` 实际执行时间比预期晚太多（`stackCost >= 6s`），说明进程整体优先级过低、任务根本没被及时调度，这类「假 ANR」直接丢弃，避免误报。
 
+#### 6.1.1 AnrHandleTask 的回溯还原链路（核心）
+
+`AnrHandleTask.run()` 是 LooperAnrTracer 的心脏——它把「卡顿起点以来」的方法心跳还原成「谁耗时多少」的完整栈。上面表格里「Trace 栈」这一行，靠的就是这条链路：
+
+```java
+@Override
+public void run() {
+    long curTime = SystemClock.uptimeMillis();
+    long[] data = AppMethodBeat.getInstance().copyData(beginRecord);   // ① 取起点→当前的方法心跳
+    beginRecord.release();
+
+    LinkedList<MethodItem> stack = new LinkedList<>();
+    if (data.length > 0) {
+        TraceDataUtils.structuredDataToStack(data, stack, true, curTime);  // ② i/o 配对还原方法栈
+        TraceDataUtils.trimStack(stack, Constants.TARGET_EVIL_METHOD_STACK, filter);  // ③ 裁剪 + 去噪
+    }
+
+    long stackCost = Math.max(Constants.DEFAULT_ANR,
+            TraceDataUtils.stackToString(stack, reportBuilder, logcatBuilder));  // ④ 渲染 + 求最长耗时
+
+    String stackKey = TraceDataUtils.getTreeKey(stack, stackCost);   // ⑤ 聚合去重 key
+
+    if (stackCost >= Constants.DEFAULT_ANR_INVALID) {
+        return;   // ⑥ 假 ANR：看门狗任务自己都没被及时调度，直接丢弃
+    }
+    // ⑦ 组装 JSON（trace 栈 + 线程栈 + 内存 + 进程 + 场景）上报……
+}
+```
+
+逐步拆解：
+
+| 步骤 | 方法 | 作用 |
+| --- | --- | --- |
+| ① 取数 | `AppMethodBeat.copyData(beginRecord)` | 把 `onDispatchBegin` 时 `maskIndex` 记下的起点，到此刻之间全部 i/o 心跳取出（见 2.2.4 的回溯例子） |
+| ② 配对 | `structuredDataToStack(data, stack, true, curTime)` | 按 i/o 配对 + 深度还原成 `MethodItem` 链表，每个节点带 `durTime` 耗时 |
+| ③ 裁剪 | `trimStack(stack, 30, filter)` | 先按耗时阈值逐轮剔噪，再兜底截断到 30 帧 |
+| ④ 求值 | `stackToString(...)` | 渲染成 `[id count cost]` 文本，返回栈内最长方法耗时 `stackCost`（下限 5000ms） |
+| ⑤ 聚合 | `getTreeKey(stack, stackCost)` | 只保留耗时 ≥ `stackCost × 30%` 的方法拼成 key，跨设备聚合去重 |
+| ⑥ 过滤 | `stackCost >= 6000ms` | 看门狗任务自身延迟执行 → 低优先级进程的「假 ANR」，丢弃 |
+
+**③ 的过滤器是「逐轮加码」的精妙设计**——每轮把剔除阈值上浮 5ms，越耗时的帧越难被删：
+
+```java
+TraceDataUtils.trimStack(stack, Constants.TARGET_EVIL_METHOD_STACK, new IStructuredDataFilter() {
+    public boolean isFilter(long during, int filterCount) {
+        return during < (long) filterCount * Constants.TIME_UPDATE_CYCLE_MS;  // 5ms × 轮数
+    }
+    public int getFilterMaxCount() { return Constants.FILTER_STACK_MAX_COUNT; }  // 最多 60 轮
+    public void fallback(List<MethodItem> stack, int size) { /* 仍超 30 帧 → 头部硬截断 */ }
+});
+```
+
+- 第 1 轮剔除耗时 `< 5ms` 的帧、第 2 轮 `< 10ms`、第 3 轮 `< 15ms`……阈值逐轮上浮，**保证真正耗时的热点方法始终保留到最后**；
+- 最多 60 轮（阈值封顶 300ms），若仍超过 30 帧，`fallback` 直接从头部硬截断。
+
+#### 6.1.2 三种栈样式（getLooperPrinterStackStyle）
+
+同一个 ANR，主线程 Java 栈可以按需裁剪，控制上报体积：
+
+| 样式 | 常量 | 实现 | 特点 |
+| --- | --- | --- | --- |
+| SIMPLE | `STACK_STYLE_SIMPLE` | `Utils.getStack(..., 12)` | 只保留前 12 帧，最省流量 |
+| WHOLE | `STACK_STYLE_WHOLE` | `Utils.getWholeStack(..., "|*\t\t")` | 完整 Java 栈，每帧加前缀 |
+| RAW | `STACK_STYLE_RAW` | `Utils.getMainThreadJavaStackTrace()` | 最接近系统原始 dump 格式 |
+
+> 易错点：`token` 字段当前版本已退化为 0。旧版每次 `onDispatchBegin` 会 `new AnrHandleTask(record, beginNs)`，用消息起点时间当 `issue.setKey` 的去重 key；新版改成复用成员 `anrTask`（无参构造，`token` 恒 0），去重能力实际已失效。跨版本对比源码时别被这个字段误导。
+
 ### 6.2 SignalAnrTracer：信号级真实 ANR 捕获
 
 系统 ANR 时会向进程发 `SIGQUIT` 信号。`SignalAnrTracer` 通过 native 层（`trace-canary` so）捕获该信号，回调 `onANRDumped`。
@@ -707,10 +774,132 @@ long time = mMessage.getWhen() - SystemClock.uptimeMillis();
 return time < timeThreshold;   // 消息已超时排队
 ```
 
-1. **`checkErrorStateCycle()`**：若不确定，起后台线程轮询 `ActivityManager.getProcessesInErrorState()`，确认本进程确实处于 `NOT_RESPONDING` 状态；
-2. **死锁识别**：`SimpleDeadLockDetector` 解析 trace 文件，用 DFS 找「线程等锁」的有向环，额外区分「死锁型 ANR」。
+2. **`checkErrorStateCycle()`**：若不确定，起后台线程轮询 `ActivityManager.getProcessesInErrorState()`，确认本进程确实处于 `NOT_RESPONDING` 状态（详见 6.2.4）；
+3. **死锁识别**：`SimpleDeadLockDetector` 解析 trace 文件，用 DFS 找「线程等锁」的有向环，额外区分「死锁型 ANR」（详见 6.2.3）。
 
 > 价值：很多三方 ANR 上报会把「应用自己的 SIGQUIT 捕获」「系统 dump 其他进程」都当成 ANR，Matrix 用「消息延迟 + 系统错误状态 + 死锁检测」三重校验，显著降低误报率。
+
+#### 6.2.1 native 层：如何「截胡」系统的 ANR trace
+
+`SignalAnrTracer` 真正的巧思在 native 层（`trace-canary` so）。它不止「捕获」`SIGQUIT`，而是**抢在系统写完 trace 之前，把 ART 本要写到 `/data/anr/traces.txt` 的内容复制到自己指定的文件**，实现「系统 ANR 一发生、我第一个拿到全量 trace」：
+
+![SignalAnrTracer native 信号捕获链路](images/matrix-signal-anr-native.png)
+
+整条链路分四步：
+
+**① 安装信号处理器（`SignalHandler.cc`）**
+
+```cpp
+sa.sa_sigaction = signalHandler;
+sa.sa_flags = SA_ONSTACK | SA_SIGINFO | SA_RESTART;
+sigaction(SIGQUIT, &sa, &sOldHandlers);   // 替换 SIGQUIT 处理器
+// 同时 sigaltstack 装一块独立信号栈，防主线程栈溢出时信号无法处理
+```
+
+`AnrDumper` 构造时还要 `pthread_sigmask(SIG_UNBLOCK, SIGQUIT)` 把 SIGQUIT 解屏蔽（源码注释强调：不解屏蔽就捕获不到）。
+
+**② 区分信号来源（`AnrDumper::handleSignal`）**
+
+```cpp
+int fromPid = info->_si_pad[3];           // siginfo 里记录的发送者 pid
+bool fromMySelf = fromPid == getpid();
+if (sig == SIGQUIT) {
+    pthread_create(&thd, nullptr, fromMySelf ? siUserCallback : anrCallback, nullptr);
+}
+```
+
+为什么要区分？因为 Matrix 自己也会转发 SIGQUIT 给 ART 的 Signal Catcher 线程，不判断来源就会无限递归。
+
+**③ 真 ANR 的三步回调（`anrCallback`）**
+
+```cpp
+static void *anrCallback(void* arg) {
+    anrDumpCallback();          // ① 回调 Java onANRDumped()：抢在系统 dump 前拿主线程真实 Java 栈
+    hookAnrTraceWrite(false);   // ② 用 xhook 按 API level hook 掉 write/open/connect
+    sendSigToSignalCatcher();   // ③ tgkill 给 ART 的 Signal Catcher 线程发 SIGQUIT，触发真实 dump
+}
+```
+
+**④ 截胡 trace（`my_connect` / `my_open` / `my_write`）**
+
+- ART 的 Signal Catcher 线程 dump 时会 `connect` 到 socket（API ≥ 27）或 `open` `/data/anr/traces.txt`（< 27），`my_connect`/`my_open` 借此识别出该线程并置 `isTraceWrite = true`；
+- 紧接着同线程的 `my_write` 判断 `isTraceWrite && gettid() == signalCatcherTid`，把 `buf` 里的 trace 内容 `writeAnr()` 写到 Matrix 自己的 `anrTracePathString` 文件，再回调 Java `onANRDumpTrace()`。
+
+其中 **Signal Catcher 线程怎么找**（`getSignalCatcherThreadId`）：扫 `/proc/<pid>/task/*/comm` 找名字为 `"Signal Catcher"` 的线程，再核对 `/proc/<pid>/task/<tid>/status` 的 `SigBlk == 0x1000`（它屏蔽了 SIGQUIT，对它 `tgkill` 不会死循环）。
+
+> 关键点：第①步 `onANRDumped` 在系统真正 dump 前执行，此刻主线程栈还没被系统替换，能拿到**最真实的 Java 卡顿栈**；第④步又截胡了系统随后 dump 的全量 trace，喂给 Java 侧死锁检测器。两步各取所长。
+
+#### 6.2.2 onANRDumped：限时采集，防二次卡死
+
+`onANRDumped` 是 native 回调的 Java 入口，用 `CountDownLatch` 限时等待，避免采集过程本身又卡死：
+
+```java
+private synchronized static void onANRDumped() {
+    final CountDownLatch anrDumpLatch = new CountDownLatch(1);
+    new Thread(() -> {
+        stackTrace = Utils.getMainThreadJavaStackTrace();            // ① 主线程 Java 栈
+        cgroup = readCgroup();                                       // ② /proc/self/cgroup
+        currentForeground = AppForegroundUtil.isInterestingToUser(); // ③ 前后台
+        confirmRealAnr(true);                                        // ④ 判定真假 ANR
+        anrDumpLatch.countDown();
+    }, "ANR-Dump-Thread").start();
+    anrDumpLatch.await(anrReportTimeout, TimeUnit.MILLISECONDS);      // 最多等 20s
+}
+```
+
+`confirmRealAnr` 的二分决策：`isMainThreadBlocked()` 为真 → 立即 `report`；否则起 `Check-ANR-State-Thread` 后台线程轮询 `checkErrorState()`（见 6.2.4）。
+
+#### 6.2.3 SimpleDeadLockDetector：DFS 找「等锁环」
+
+这是 SignalAnrTracer 里最硬核的一段纯 Java 算法——不依赖系统判定，自己从 trace 文本里算出死锁环。两段正则先解析线程头和「持锁线程」：
+
+```java
+threadPattern   = Pattern.compile("^\"(.*?)\" .*? tid=(\\d+) \\w+$");
+lockHeldPattern = Pattern.compile("^  - .*?\\(a (.*?)\\) held by thread (\\d+)$");
+```
+
+每条线程抽象成一个节点 `ThreadNode{threadId, peerId}`，其中 `peerId` = 「我等待的锁被哪个线程持有」。于是「线程 A 等 B 持的锁、B 又等 A 持的锁」就变成一张有向图上的环，用**三态 DFS** 找环：
+
+```java
+// visit：0 未访问 / 1 访问中(在路径上) / 2 已访问完
+private ThreadNode dfsSearch(ThreadNode node) {
+    waitingList.addLast(node);
+    node.visit = 1;
+    ThreadNode peer = threadsWaitingForHeldLock.get(node.peerId);  // 我要等的锁的持有者
+    if (peer != null) {
+        if (peer.visit == 1) return peer;                 // 回到路径上的点 → 发现环！
+        if (peer.visit == 0 && (ret = dfsSearch(peer)) != null) return ret;
+    }
+    node.visit = 2;
+    waitingList.removeLast();
+    return null;
+}
+```
+
+`checkDeadLock()` 遍历所有未访问节点跑 `dfsSearch`，一旦命中 `visit == 1` 的节点即存在「A 等 B、B 等 A」的环，`waitingList` 记录环上线程。随后分类上报：
+
+| 判定 | 结论 | 回调 |
+| --- | --- | --- |
+| `hasDeadLock()` 为真 | 死锁型 ANR | `onDeadLockAnrDetected(main, t1, t2, waitingList)` |
+| 主线程栈含 `android.os.MessageQueue.nativePollOnce` | 主线程卡在 native 轮询 | `onMainThreadStuckAtNativePollOnce(...)` |
+
+#### 6.2.4 checkErrorState：向系统二次确认
+
+当 `isMainThreadBlocked()` 不能立刻下结论时，`checkErrorState()` 直接问系统「我现在到底是不是 ANR」：
+
+```java
+for (ActivityManager.ProcessErrorStateInfo proc : am.getProcessesInErrorState()) {
+    // 别的 app 的 ANR 信号，别误判成自己的
+    if (proc.uid != Process.myUid() && proc.condition == NOT_RESPONDING) return false;
+    if (proc.pid != Process.myPid()) continue;      // 只看本进程
+    if (proc.condition != NOT_RESPONDING) continue;
+    return true;                                     // 系统确认：本进程 NOT_RESPONDING
+}
+```
+
+- `Check-ANR-State-Thread` 以 500ms 间隔轮询，最多 40 次（= 20s），命中即 `report(true, ...)`；
+- `report` 里 `fromProcessErrorState = true` 会一并上报，标记该 ANR 是「系统已确认」的，可信度最高；
+- 另外 `report` 末尾更新 `lastReportedTimeStamp`，配合 `onNativeBacktraceDumped` 里「20s 内已报过就不再重复报」的去重逻辑。
 
 ---
 
