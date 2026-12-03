@@ -164,13 +164,18 @@ public void triggerGc() {
 }
 ```
 
-`Thread.sleep(100)` + `runFinalization()` 是让 GC 更彻底（执行 finalize），但也说明**主动 `Runtime.gc()` 是有代价的 stop-the-world**。Matrix 用三层机制把这份代价压到可接受范围：
+`Thread.sleep(100)` + `runFinalization()` 是让 GC 更彻底（执行 finalize）。这里必须澄清一个常见误解：**主动 `Runtime.gc()` 是一次 stop-the-world 的全局暂停，主线程也会被一并冻结**——所以"GC 跑在后台线程就不卡"是不准确的。Matrix 能保证的只是"GC 的**调度与前后处理**（遍历队列、`sleep(100)`、`runFinalization()`）不占主线程，却**消不掉 GC 本身的 STW 停顿**。它真正做的是用四层手段，把这份停顿**挪到低敏感时刻 + 压低频率**：
 
 | 机制 | 作用 |
 | --- | --- |
-| 后台线程 | GC 跑在 `RetryableTaskExecutor` 的独立 `HandlerThread` 上，不卡主线程 |
+| 低敏感时机 | `onActivityDestroyed` 后 `postDelayed(triggerGc, 2000)`——用户已离开该页面；扫描多在后台，此时帧率/交互不敏感 |
+| 后台调度 | 触发逻辑跑在 `RetryableTaskExecutor` 的独立 `HandlerThread` 上，`sleep`/`runFinalization()`/队列遍历不占主线程 |
 | 扫描频率 | `mScanDestroyedActivitiesTask` 按 `scanInterval`（前台 1 分钟/后台 20 分钟）调度，GC 只在扫描时触发 |
-| 频率限制 | NO_DUMP 模式下两次 GC 间隔 ≥ `scanInterval/2 - 100`（约 30s） |
+| 频率限制 | NO_DUMP 模式下两次 GC 间隔 ≥ `scanInterval/2 - 100`（约 30s），不会高频抖动 |
+
+> **为什么这份 STW 仍可接受**：现代 ART 的常规回收已是并发 GC（大部分工作不在 STW 阶段）；显式 full GC 在堆不大（几百 MB）时，STW 通常只有几十~几百毫秒，配合"低敏感时机 + 限频"，肉眼基本无感。这是 LeakCanary 一脉相承的取舍——**用偶发、低敏感的短 STW，换取"对象到底有没有被回收"的准确判定**。
+>
+> 注意区分这里的**两种"卡顿"**：`triggerGc` 的 STW 是小的、所有 DumpMode 都绕不开的；真正秒级的大卡顿来自第三章的 `Debug.dumpHprofData`（suspend 运行时 + 全堆写盘），那才是 `FORK_DUMP` 要解决的问题。
 
 > **易错点**：频率限制**只在 `NO_DUMP` 模式生效**——`AUTO_DUMP`/`FORK_DUMP` 等模式本来就是测试/调试场景，追求"快速复现泄漏"，宁可多 GC 几次也要尽快确认。生产环境推荐 `NO_DUMP` 或 `FORK_*`，其中 `NO_DUMP` 的 GC 频率被卡得最死。
 
@@ -675,7 +680,7 @@ Issue 类型（`SharePluginInfo.IssueType`）覆盖了全链路各环节：
 
 - **两大模块**：`matrix-resource-canary`（泄漏检测，主体）+ `matrix-memory-canary`（用量监控）。
 - **判定泄漏**：`ActivityRefWatcher` 用 `WeakReference` 指向销毁的 Activity，`triggerGc` 后弱引用仍在 → 疑似泄漏；`Debug.isDebuggerConnected()` 时跳过；默认最多重检测 **10 次**确认。
-- **GC 性能三层控制**：GC 跑在独立 `HandlerThread`（不卡主线程）；扫描频率前台 1min/后台 20min；NO_DUMP 模式两次 GC 间隔 ≥ `scanInterval/2 - 100`（约 30s）。
+- **GC 性能控制（注意 `Runtime.gc()` 是全局 STW）**：低敏感时机（销毁后 2s / 后台）+ 独立 `HandlerThread` 调度 + 限频（前台 1min/后台 20min 扫描，NO_DUMP 两次 GC ≥ 30s）；真正秒级卡顿是 `dumpHprofData`，由 fork dump 解决。
 - **上报去重 + 省电**：`FilePublisher` 按 Activity 类名去重、24h 过期、SP 持久化；队列空时 `wait()` 休眠、销毁时 `notifyAll()` 唤醒。
 - **锚点契约**：`DestroyedActivityInfo` 的类名 + `mKey`/`mActivityRef` 字段名硬编码在分析器里，改名字必须同步。
 - **七种 DumpMode**：NO_DUMP / AUTO_DUMP / MANUAL_DUMP / SILENCE_ANALYSE / FORK_DUMP / FORK_ANALYSE(NativeForkAnalyzeProcessor) / LAZY_FORK_ANALYZE。
