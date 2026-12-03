@@ -34,6 +34,10 @@ Matrix 内存监控分两个维度，解决两类完全不同的问题：
 | 泄漏检测 | `matrix-resource-canary` | Activity/对象无法被 GC 回收 | 弱引用监控 + Hprof dump + 引用链分析 |
 | 用量监控 | `matrix-memory-canary` | 进程/应用内存占用超标 | 后台 PSS 阈值告警 |
 
+> **监控边界澄清（重要）**：Matrix 的**运行时"泄漏"监控只覆盖 Activity**——`Watcher` 接口的官方实现只有 `ActivityRefWatcher` 一个，`ResourcePlugin` 也只注册了 `onActivityDestroyed` 这一个生命周期回调，**并不直接监控** Bitmap / Service / Fragment / Dialog 等对象。
+>
+> Bitmap 出现在**分析阶段**而非监控阶段：`DuplicatedBitmapAnalyzer` 位于 `analyzer-cli`（离线命令行工具，Android 运行时**不调用**它），从 dump 出的 Hprof 里找「内容相同却重复加载」的 Bitmap；`HprofBufferShrinker` 裁剪时按 MD5 去重 Bitmap buffer（见第五章）。这属于**「内存浪费」检测，不是「泄漏」检测**——泄漏是"对象不可达却未回收"，重复 Bitmap 是"对象可达但冗余加载"。而 `matrix-memory-canary` 监控的是 java/native/PSS **用量**是否超标，同样不是对象级泄漏。
+
 其中 `matrix-resource-canary` 是主体（移植自 LeakCanary，但做了大量工程化改造），由 4 个子模块组成：
 
 | 子模块 | 职责 |
