@@ -66,6 +66,25 @@ Android 的耗电监控有两类截然不同的思路：
 
 三者配合的链路：**Hook 捕获耗电行为 → Jiffies 量化 CPU 占用 → PowerProfile 换算成电量**。
 
+下面把三个支柱的**含义**与**作用**各用一句话讲透——它们分别回答监控链路里的三个子问题：
+
+**① Binder Hook —— 解决「怎么知道 App 干了什么耗电的事」**
+
+- **含义**：Android 里 App 与系统服务（`PowerManagerService`、`AlarmManagerService`、`LocationManagerService` 等）之间靠 **Binder** 做跨进程通信。App 拿 WakeLock、设 Alarm、请求定位，本质都是「通过 Binder 调系统服务的某个方法」；而 **Hook（钩子）** 就是"在半路把这个调用拦下来"。Matrix 的做法是：把系统服务缓存在 `ServiceManager.sCache` 里的那个 Binder 对象，**偷换成自己写的动态代理**——此后 App 每次调系统服务，都会先经过这个代理，Matrix 就能在代理里"偷听"到「谁、在什么时刻、调了什么方法」。
+- **作用**：这是唯一能**直接拿到"耗电行为"本身**的手段。因为拿 WakeLock、设 Alarm 这类动作没有生命周期回调，不 Hook 就完全看不见。Hook 之后才能拦截 `acquireWakeLock`、`set`、`requestLocationUpdates` 等调用，并**顺带采集调用栈**，把耗电行为定位到具体代码行。
+
+**② Jiffies —— 解决「怎么量化 CPU 被占用了多少」**
+
+- **含义**：**jiffy 是 Linux 内核的 CPU 时间片单位**。Android 上 `JIFFY_HZ = 100`，即内核每秒产生 100 个 tick，**1 jiffy = 10ms**。每个线程"真正在 CPU 上跑了多久"就按 jiffies 累加，内核把这个累计值写进 `/proc/<pid>/task/<tid>/stat` 文件。所以 jiffies 的本质就是"**CPU 用了多少时间**"的计数器（用户态 `utime` + 内核态 `stime` + 子进程 `cutime`/`cstime`）。
+- **作用**：耗电最大的来源是 CPU，要算耗电必须先知道"CPU 被占了多久"。jiffies 提供了**进程级、线程级**的精确 CPU 时间——既能知道"整个 App 用了多少 CPU"，也能定位"具体是哪个线程在后台空转烧 CPU"。它是 PowerProfile 换算电量时"时间"这一项的唯一输入。
+
+**③ PowerProfile —— 解决「怎么把 CPU 时间换成电量」**
+
+- **含义**：Android 设备出厂时，厂商会标定一份**功耗表** `power_profile.xml`，记录"每个硬件在每种状态下每小时消耗多少电"——例如 CPU 在 2.0GHz 档每小时多少 mAh、WiFi 扫描每小时多少 mAh、GPS 开启每小时多少 mAh。`PowerProfile` 就是负责把这张表读进内存、按需查询的类。
+- **作用**：有了它，才能把 jiffies 得到的"时间"乘以"功耗"得到"电量"：**电量(mAh) = 功耗(mAh/h) × 时间(h)**。没有这张表，jiffies 只能告诉你"CPU 跑了 100 万 tick"，却无法回答"这值多少电"。
+
+> **一句话串起来**：Hook 告诉你"发生了什么耗电行为"，Jiffies 告诉你"花了多少 CPU 时间"，PowerProfile 告诉你"这些时间值多少电量"——三者合起来，才能从"发现行为"一路走到"算出耗电"。
+
 ![Matrix 耗电监控整体架构](images/matrix-battery-overview.png)
 
 ### 1.3 类结构
