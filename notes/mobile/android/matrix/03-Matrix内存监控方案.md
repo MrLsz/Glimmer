@@ -145,17 +145,129 @@ public Status execute() {
 | `mDetectedCount < 10` | 系统可能"忽略"本次 GC，需多次确认 | 默认 `mMaxRedetectTimes = 10` |
 | `isPublished` | 同 Activity 已上报过不再重复 | 去重 |
 
-`triggerGc` 本身也很讲究——主动触发多次 GC 并 `runFinalization`，尽量消除"GC 没来得及跑"的误判：
+`triggerGc` 的完整实现其实还带**频率限制**——避免"每个待检测 Activity 都触发一次 GC"变成高频抖动：
 
 ```java
+private long lastTriggeredTime = 0;
+
 public void triggerGc() {
+    long current = System.currentTimeMillis();
+    // NO_DUMP 模式下限制 GC 频率：两次 GC 间隔不得小于 scanInterval/2 - 100
+    if (mDumpHprofMode == ResourceConfig.DumpMode.NO_DUMP
+            && current - lastTriggeredTime < getScanIntervalMillis() / 2 - 100) {
+        return;   // 频率未到，跳过本次 GC
+    }
+    lastTriggeredTime = current;
     Runtime.getRuntime().gc();
     try { Thread.sleep(100); } catch (InterruptedException e) {}
     Runtime.getRuntime().runFinalization();
 }
 ```
 
-> 前后台扫描间隔不同（`ResourceConfig` 可配）：前台默认 **1 分钟**、后台默认 **20 分钟**，后台大幅降低扫描频率以省电，源码里 `onForeground` 会动态切换 `mDetectExecutor` 的延迟。
+`Thread.sleep(100)` + `runFinalization()` 是让 GC 更彻底（执行 finalize），但也说明**主动 `Runtime.gc()` 是有代价的 stop-the-world**。Matrix 用三层机制把这份代价压到可接受范围：
+
+| 机制 | 作用 |
+| --- | --- |
+| 后台线程 | GC 跑在 `RetryableTaskExecutor` 的独立 `HandlerThread` 上，不卡主线程 |
+| 扫描频率 | `mScanDestroyedActivitiesTask` 按 `scanInterval`（前台 1 分钟/后台 20 分钟）调度，GC 只在扫描时触发 |
+| 频率限制 | NO_DUMP 模式下两次 GC 间隔 ≥ `scanInterval/2 - 100`（约 30s） |
+
+> **易错点**：频率限制**只在 `NO_DUMP` 模式生效**——`AUTO_DUMP`/`FORK_DUMP` 等模式本来就是测试/调试场景，追求"快速复现泄漏"，宁可多 GC 几次也要尽快确认。生产环境推荐 `NO_DUMP` 或 `FORK_*`，其中 `NO_DUMP` 的 GC 频率被卡得最死。
+
+此外，源码里还留着一个被注释掉的**「哨兵对象」设计**（LeakCanary 经典思路），值得了解：
+
+```java
+// final WeakReference<Object[]> sentinelRef = new WeakReference<>(new Object[1024 * 1024]);
+// triggerGc();
+// if (sentinelRef.get() != null) {
+//     // System ignored our gc request, we will retry later.
+//     return Status.RETRY;
+// }
+```
+
+它用一个 1MB 的哨兵弱引用验证「GC 是否真的执行了」——若 GC 后哨兵还活着，说明系统忽略了这次 GC 请求，就重试而非误判。Matrix 注释掉了它，因为 `sleep(100) + runFinalization()` 通常已足够让 GC 生效，但这套「用哨兵验证 GC」的思路仍是理解泄漏检测准确率的关键。
+
+除「GC + 多次确认」这条主线外，`ActivityRefWatcher` 还有三处容易被忽略、却决定了「监控本身是否划算」的设计——**上报去重、队列省电、动态频率**。
+
+**① 上报去重：`FilePublisher` 24h 过期 + SharedPreferences 持久化**
+
+`ActivityRefWatcher extends FilePublisher`，这个父类专门负责「同一个泄漏别反复上报」：
+
+```java
+public class FilePublisher extends IssuePublisher {
+    private final long mExpiredTime;                    // 过期阈值
+    private final HashMap<String, Long> mPublishedMap;  // 内存缓存：key -> 上报时间戳
+    private final SharedPreferences.Editor mEditor;     // 落盘持久化
+
+    public boolean isPublished(String key) {
+        if (!mPublishedMap.containsKey(key)) return false;
+        long start = mPublishedMap.get(key);
+        if (start <= 0 || (System.currentTimeMillis() - start) > mExpiredTime) {
+            mEditor.remove(key).apply();   // 超时 → 清除，允许再次上报
+            mPublishedMap.remove(key);
+            return false;
+        }
+        return true;
+    }
+
+    public void markPublished(String key, boolean persist) {
+        if (mPublishedMap.containsKey(key)) return;
+        long now = System.currentTimeMillis();
+        mPublishedMap.put(key, now);
+        if (persist) mEditor.putLong(key, now).apply();  // 写 SP，进程重启后仍记得
+    }
+}
+```
+
+`ActivityRefWatcher` 传入的过期时间 `FILE_CONFIG_EXPIRED_TIME_MILLIS = TimeUnit.DAYS.toMillis(1)`，即 **24 小时**。三个要点：
+
+| 要点 | 说明 |
+| --- | --- |
+| 按**类名**去重 | `isPublished(info.mActivityName)` 用的是 Activity 类名，不是 2.3 里的 `mKey`。`mKey` 每次都带随机 UUID，天然不重复；按类名才能做到「同一类 Activity 的泄漏 24h 内只报一次」 |
+| 入队前就去重 | `pushDestroyedActivityInfo` 里，`NO_DUMP`/`AUTO_DUMP` 模式命中已上报则直接 `return`，**连队列都不进**，省掉后续所有 GC 与扫描开销 |
+| 24h 自动过期 | 防止「某个 Activity 泄漏因去过重一直不报」；超时后 `isPublished` 返回 false 并顺手清除，允许再次上报。持久化到 SharedPreferences，进程重启也不丢 |
+
+**② 队列 wait/notify：空队列休眠省电**
+
+扫描任务在 `execute()` 里发现队列为空时，不是空转轮询，而是 `wait()` 挂起，直到有 Activity 销毁才被唤醒：
+
+```java
+// pushDestroyedActivityInfo 末尾：
+mDestroyedActivityInfos.add(destroyedActivityInfo);
+synchronized (mDestroyedActivityInfos) {
+    mDestroyedActivityInfos.notifyAll();   // 唤醒等待中的扫描任务
+}
+
+// execute() 开头：
+if (mDestroyedActivityInfos.isEmpty()) {
+    synchronized (mDestroyedActivityInfos) {
+        while (mDestroyedActivityInfos.isEmpty()) {
+            mDestroyedActivityInfos.wait();  // 队列为空，线程休眠，零 CPU 占用
+        }
+    }
+    return Status.RETRY;
+}
+```
+
+注意用的是 `while (isEmpty())` 而不是 `if (isEmpty())`——`wait()` 可能被**虚假唤醒**（spurious wakeup），`while` 保证被唤醒后重新检查队列，队列仍空就继续睡。这套 wait/notify 让监控在没有 Activity 销毁的时段几乎不耗电，有销毁又立即响应，兼顾省电与及时性。
+
+**③ 前后台扫描频率动态切换**
+
+扫描间隔不是固定的，而是随前后台状态切换：
+
+```java
+public void onForeground(boolean isForeground) {
+    if (isForeground) {
+        mDetectExecutor.clearTasks();
+        mDetectExecutor.setDelayMillis(mFgScanTimes);   // 前台：默认 1 分钟
+        mDetectExecutor.executeInBackground(mScanDestroyedActivitiesTask);
+    } else {
+        mDetectExecutor.setDelayMillis(mBgScanTimes);   // 后台：默认 20 分钟
+    }
+}
+```
+
+前台用户正在交互，泄漏要尽快发现，用 `mFgScanTimes`（默认 1 分钟）并立刻重新调度；退后台则放宽到 `mBgScanTimes`（默认 20 分钟），进一步压低后台开销。这也和上面「GC 只在扫描时触发」呼应——后台扫描少了，GC 也就更少。
 
 ### 2.3 关键字段与去重 key
 
@@ -563,6 +675,8 @@ Issue 类型（`SharePluginInfo.IssueType`）覆盖了全链路各环节：
 
 - **两大模块**：`matrix-resource-canary`（泄漏检测，主体）+ `matrix-memory-canary`（用量监控）。
 - **判定泄漏**：`ActivityRefWatcher` 用 `WeakReference` 指向销毁的 Activity，`triggerGc` 后弱引用仍在 → 疑似泄漏；`Debug.isDebuggerConnected()` 时跳过；默认最多重检测 **10 次**确认。
+- **GC 性能三层控制**：GC 跑在独立 `HandlerThread`（不卡主线程）；扫描频率前台 1min/后台 20min；NO_DUMP 模式两次 GC 间隔 ≥ `scanInterval/2 - 100`（约 30s）。
+- **上报去重 + 省电**：`FilePublisher` 按 Activity 类名去重、24h 过期、SP 持久化；队列空时 `wait()` 休眠、销毁时 `notifyAll()` 唤醒。
 - **锚点契约**：`DestroyedActivityInfo` 的类名 + `mKey`/`mActivityRef` 字段名硬编码在分析器里，改名字必须同步。
 - **七种 DumpMode**：NO_DUMP / AUTO_DUMP / MANUAL_DUMP / SILENCE_ANALYSE / FORK_DUMP / FORK_ANALYSE(NativeForkAnalyzeProcessor) / LAZY_FORK_ANALYZE。
 - **fork dump 精髓**：`suspend_runtime` → `fork`（Copy-on-Write）→ 父进程 `resume_runtime`，子进程异步 dump，父子通过文件通信；仅 API ≤ 31 支持。
