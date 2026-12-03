@@ -86,6 +86,7 @@ Glimmer/
 | 1 | [Matrix总体架构与插件体系](notes/mobile/android/matrix/01-Matrix总体架构与插件体系.md) | 整体架构、Plugin状态机与生命周期、Issue上报链路、多进程生命周期 |
 | 2 | [Matrix卡顿监控方案](notes/mobile/android/matrix/02-Matrix卡顿监控方案.md) | Looper消息监控+方法插桩+帧回调三大支柱、卡顿回溯、ANR双方案 |
 | 3 | [Matrix内存监控方案](notes/mobile/android/matrix/03-Matrix内存监控方案.md) | Activity弱引用泄漏检测、dump、Hprof裁剪与引用链分析、内存监控 |
+| 4 | [Matrix耗电监控方案](notes/mobile/android/matrix/04-Matrix耗电监控方案.md) | Binder Hook+Jiffies+PowerProfile三大支柱、WakeLock/Alarm/Looper监控、电量换算 |
 
 #### Android
 
