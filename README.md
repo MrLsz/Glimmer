@@ -84,8 +84,8 @@ Glimmer/
 | 序号 | 文件 | 说明 |
 | :---: | ---- | ---- |
 | 1 | [Matrix总体架构与插件体系](notes/mobile/android/matrix/01-Matrix总体架构与插件体系.md) | 整体架构、Plugin状态机与生命周期、Issue上报链路、多进程生命周期 |
-| 2 | [Matrix卡顿监控方案](notes/mobile/android/matrix/02-Matrix卡顿监控方案.md) | Looper消息监控+方法插桩+帧回调三大支柱、卡顿回溯还原、ANR双方案 |
-| 3 | [Matrix内存监控方案](notes/mobile/android/matrix/03-Matrix内存监控方案.md) | Activity弱引用泄漏检测、fork子进程dump、Hprof裁剪与引用链分析、内存用量监控 |
+| 2 | [Matrix卡顿监控方案](notes/mobile/android/matrix/02-Matrix卡顿监控方案.md) | Looper消息监控+方法插桩+帧回调三大支柱、卡顿回溯、ANR双方案 |
+| 3 | [Matrix内存监控方案](notes/mobile/android/matrix/03-Matrix内存监控方案.md) | Activity弱引用泄漏检测、dump、Hprof裁剪与引用链分析、内存监控 |
 
 #### Android
 
@@ -241,7 +241,7 @@ Glimmer/
 | 2 | [Kuikly跨端框架总览](notes/cross-platform/02-Kuikly跨端框架总览.md) | Kuikly 总体框架结构、代码目录、核心机制、布局引擎、打包与动态化 |
 | 3 | [Kuikly渲染机制详解](notes/cross-platform/03-Kuikly渲染机制详解.md) | UI 体系（类层级/属性/事件/响应式/指令/控件）、nativeRef/methodId/Export |
 | 4 | [KMP跨平台原理与使用](notes/cross-platform/04-KMP跨平台原理与使用.md) | 定位与源码集、expect/actual、Android/iOS 集成、生态、编译运行原理 |
-| 5 | [ReactNative跨平台](notes/cross-platform/05-ReactNative跨平台.md) | 定位、三层架构与线程模型、渲染原理（Fiber/Yoga）、Bridge 旧架构、JSI/Fabric/TurboModules/Codegen 新架构、Native Modules 通信、Hermes、工程生态、选型 |
+| 5 | [ReactNative跨平台](notes/cross-platform/05-ReactNative跨平台.md) | 定位、三层架构与线程模型、渲染原理（Fiber/Yoga）、Bridge架构、JSI等 |
 
 ### AI 开发
 
