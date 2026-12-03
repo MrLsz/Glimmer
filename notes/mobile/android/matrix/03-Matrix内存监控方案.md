@@ -20,6 +20,12 @@
 - [五、Hprof 裁剪：HprofBufferShrinker](#五hprof-裁剪hprofbuffershrinker)
 - [六、泄漏后处理：ActivityLeakFixer](#六泄漏后处理activityleakfixer)
 - [七、内存用量监控：matrix-memory-canary](#七内存用量监控matrix-memory-canary)
+  - [7.1 三大采集器与装配](#71-三大采集器与装配)
+  - [7.2 内存指标名词：VSS、RSS、PSS、USS](#72-内存指标名词vssrsspssuss)
+  - [7.3 本进程监控：ProcessBgMemoryMonitor](#73-本进程监控processbgmemorymonitor)
+  - [7.4 去抖算法：Threshold](#74-去抖算法threshold)
+  - [7.5 多进程求和：AppBgSumPssMonitor](#75-多进程求和appbgsumpsmonitor)
+  - [7.6 系统 trim 转发：TrimMemoryNotifier](#76-系统-trim-转发trimmemorynotifier)
 - [八、上报链路](#八上报链路)
 - [附：高频速记](#附高频速记)
 
@@ -594,56 +600,217 @@ public static void fixInputMethodManagerLeak(Context destContext) {
 
 ## 七、内存用量监控：matrix-memory-canary
 
-与 resource-canary 的"找泄漏对象"不同，`matrix-memory-canary` 监控的是"**内存用量是否超标**"，在**后台**（staged/deep background）定时采样，超阈值告警：
+与 resource-canary 的"找泄漏对象"不同，`matrix-memory-canary` 监控的是"**内存用量是否超标**"：在**进程/应用进入后台**（staged / deep background）后定时采样，连续超阈值才告警。它不 dump、不找引用链，只回答一个问题——「**这个进程/应用的内存是不是快爆了**」。
+
+### 7.1 三大采集器与装配
+
+`MemoryCanaryPlugin.start()` 按「是否 supervisor 进程」分发，共三类组件：
+
+```kotlin
+override fun start() {
+    ...
+    memoryCanaryConfig.apply {
+        val isSupervisor = safeLet(tag, defVal = false) { ProcessSupervisor.isSupervisor }
+        if (isSupervisor) {
+            AppBgSumPssMonitor.init(appBgSumPssMonitorConfigs)   // 只有 supervisor 进程跑
+        }
+        processBgMemoryMonitorConfigs.forEach {
+            ProcessBgMemoryMonitor(it).init()                      // 每个进程都跑
+        }
+        TrimMemoryNotifier.init(trimMemoryConfig)                  // 默认关闭
+    }
+}
+```
+
+| 采集器 | 运行位置 | 采集对象 | 默认是否开启 |
+| --- | --- | --- | --- |
+| `ProcessBgMemoryMonitor` | **每个进程** | 本进程 java / native / debugPss / amsPss 四维 | 是 |
+| `AppBgSumPssMonitor` | **仅 supervisor 进程** | 本应用**所有进程**的 PSS 求和 | 是（阈值默认 `Long.MAX_VALUE` 不告警） |
+| `TrimMemoryNotifier` | 每进程（可分四级） | 系统 `onTrimMemory`/`onLowMemory` 事件 | 否（`enable = false`） |
+
+`supervisor` 是 Matrix 多进程架构下的「主进程」（负责汇总的那个进程，见 `ProcessSupervisor`）。多进程求和这种全局指标只能由它来做，所以 `AppBgSumPssMonitor` 只挂在 supervisor 上。
+
+### 7.2 内存指标名词：VSS、RSS、PSS、USS
+
+先厘清这几个高频名词，否则下面四维指标会看得一头雾水：
+
+| 指标 | 全称 | 含义 | Android 里的用途 |
+| --- | --- | --- | --- |
+| VSS | Virtual Set Size | 进程申请的**虚拟地址空间**总量，含未真正占用的保留空间、共享库映射 | 数值虚高，基本不用于判断压力 |
+| RSS | Resident Set Size | 进程实际占用的**物理内存**，含共享库物理页 | 多进程会重复计入同一份共享库，求和虚高 |
+| PSS | Proportional Set Size | RSS 基础上，把**共享内存按共享进程数均摊** | **Android 判断内存占用的标准**，LMK 就看 PSS |
+| USS | Unique Set Size | 进程**独占**的物理内存（不含任何共享） | 杀掉进程真正能释放的量，衡量私有泄漏最准 |
+
+大小关系恒成立：`VSS ≥ RSS ≥ PSS ≥ USS`。
+
+再区分两组容易混的：
+
+| 指标 | 归属 | 采集方式 | 泄漏特征 |
+| --- | --- | --- | --- |
+| Java Heap | ART/Dalvik 虚拟机堆 | `Runtime.totalMemory() - freeMemory()` | GC 可回收，泄漏靠 resource-canary 找引用链 |
+| Native Heap | C/C++ 层 `malloc/new` 堆 | `Debug.getNativeHeapAllocatedSize()` | **不受 Java GC 直接管理**，泄漏更难发现（JNI、OpenGL、API26+ 的 Bitmap 等） |
+
+而 PSS 又有「**两个口径**」，是 Matrix 同时采两份的原因：
+
+| 指标 | 采集方式 | 数据来源 | 用途 |
+| --- | --- | --- | --- |
+| `debugPss` | 进程自己调 `Debug.getMemoryInfo()` | 现读 `/proc/self/smaps` 计算，字段细（java/native/graphic/code/stack 各多少） | 自诊断，拆解"内存花在哪" |
+| `amsPss` | Binder 问 `ActivityManager.getProcessMemoryInfo(pid)` | AMS 缓存的 `/proc/<pid>/smaps` | **系统 LMK 判死刑的依据**，与系统口径一致 |
+
+两者统计口径、采样时机不同，数值可能略有差异。`PssInfo` 的细分字段来自 `Debug.MemoryInfo.memoryStats`：`totalPssK` 加 `pssJavaK / pssNativeK / pssGraphicK / pssSystemK / pssSwapK / pssCodeK / pssStackK / pssPrivateOtherK`，分别对应 `summary.java-heap / native-heap / graphics / system / total-swap / code / stack / private-other`。
+
+### 7.3 本进程监控：ProcessBgMemoryMonitor
+
+默认配置（`ProcessBgMemoryMonitorConfig`）：
 
 ```kotlin
 class ProcessBgMemoryMonitorConfig(
-    val checkInterval: Long = 3 分钟,
-    javaThresholdByte: Long = 250 * 1024 * 1024L,   // java 堆 250MB
-    nativeThresholdByte: Long = 500 * 1024 * 1024L, // native 500MB
-    amsPssThresholdK: Long = 1024 * 1024,           // amsPss 1GB
-    debugPssThresholdK: Long = 1024 * 1024,         // debugPss 1GB
-    checkTimes: Int = 3,                             // 连续 3 次
+    val enable: Boolean = true,
+    val bgStatefulOwner: IBackgroundStatefulOwner = ProcessStagedBackgroundOwner,
+    val checkInterval: Long = TimeUnit.MINUTES.toMillis(3),   // 3 分钟
+    javaThresholdByte: Long = 250 * 1024 * 1024L,             // java 堆 250MB
+    nativeThresholdByte: Long = 500 * 1024 * 1024L,           // native 500MB
+    amsPssThresholdK: Long = 1024 * 1024,                     // amsPss 1GB
+    debugPssThresholdK: Long = 1024 * 1024,                   // debugPss 1GB
+    checkTimes: Int = 3,                                       // 连续 3 次
+    val callback: (memInfo: MemInfo) -> Unit = { /* do report */ },
 )
 ```
 
-核心是 `Threshold.check` 的**连续 N 次去抖**设计——瞬时波动不告警，连续超阈值才上报：
+`MemoryCanaryConfig` 默认给 `ProcessBgMemoryMonitor` 配了**两个** bgStatefulOwner（`ProcessStagedBackgroundOwner` + `ProcessDeepBackgroundOwner`），即"阶段性后台"和"深度后台"两个阶段各自独立监控。
+
+「**只在后台采样**」是关键省电设计——`observeForever` 监听后台状态，进入后台才 `postDelayed`，退出后台就 `removeCallbacks`：
 
 ```kotlin
-internal fun check(size: Long, cb: () -> Unit): Boolean {
-    val over = size > this.size
-    if (over && ++check == checkTimes) {
-        cb.invoke()          // 连续 checkTimes 次超阈值 → 才回调
-    } else if (!over) {
-        check = 0            // 一旦回落，计数清零
-    }
-    return over
+fun init() {
+    config.bgStatefulOwner.observeForever(object : IStateObserver {
+        override fun on()  { runningHandler.postDelayed(delayCheckTask, config.checkInterval) }
+        override fun off() { runningHandler.removeCallbacks(delayCheckTask) }
+    })
 }
 ```
 
-三个 monitor 分工：
-
-| Monitor | 监控对象 | 触发条件 |
-| --- | --- | --- |
-| `ProcessBgMemoryMonitor` | 本进程 java/native/debugPss/amsPss | 进程进入后台后每 3 分钟检查 |
-| `AppBgSumPssMonitor` | **所有进程** PSS 总和 | app 进入后台（仅 supervisor 进程执行） |
-| `TrimMemoryNotifier` | 系统 `onTrimMemory` | 转发 trim 事件 |
-
-`ProcessBgMemoryMonitor.check` 一次采样四维指标（java/native/debugPss/amsPss），任一连续超阈值即 `callback(memInfo)` 上报：
+`check()` 一次采样四维，任一连续超阈值即 `callback(memInfo)` 上报：
 
 ```kotlin
 private fun check() {
-    val memInfo = MemInfo.getCurrentProcessFullMemInfo()
-    arrayOf(
-        "java" to javaThresholdByte.check(memInfo.javaMemInfo.usedByte) { shouldCallback = true },
-        "native" to nativeThresholdByte.check(memInfo.nativeMemInfo.usedByte) { shouldCallback = true },
-        "debugPss" to debugPssThresholdK.check(memInfo.debugPssInfo.totalPssK) { shouldCallback = true },
-        "amsPss" to amsPssThresholdK.check(memInfo.amsPssInfo.totalPssK) { shouldCallback = true },
-    )
+    val memInfo = MemInfo.getCurrentProcessFullMemInfo()   // 一次拿全四维
+    var shouldCallback = false
+    val overThreshold = config.run {
+        arrayOf(
+            "java"     to javaThresholdByte.check(memInfo.javaMemInfo!!.usedByte) { shouldCallback = true },
+            "native"   to nativeThresholdByte.check(memInfo.nativeMemInfo!!.usedByte) { shouldCallback = true },
+            "debugPss" to debugPssThresholdK.check(memInfo.debugPssInfo!!.totalPssK.toLong()) { shouldCallback = true },
+            "amsPss"   to amsPssThresholdK.check(memInfo.amsPssInfo!!.totalPssK.toLong()) { shouldCallback = true }
+        ).any { it.second }
+    }
+    if (overThreshold && shouldCallback) config.callback.invoke(memInfo)
 }
 ```
 
-> 与 resource-canary 定位互补：一个回答「**哪个 Activity 泄漏了、引用链是什么**」，一个回答「**这个进程/应用内存是不是快爆了**」。两者都只在前台轻量、后台低频/静默，符合线上可用的原则。
+四维指标来源（`MemInfo.getCurrentProcessFullMemInfo()` → `MemInfoFactory`）：
+
+| 字段 | 采集 | 含义 |
+| --- | --- | --- |
+| `javaMemInfo.usedByte` | `Runtime.totalMemory() - freeMemory()` | Java 堆已用 |
+| `nativeMemInfo.usedByte` | `Debug.getNativeHeapAllocatedSize()` | Native 堆已分配 |
+| `debugPssInfo.totalPssK` | `Debug.getMemoryInfo()` | 本进程 PSS（自诊断口径） |
+| `amsPssInfo.totalPssK` | `ActivityManager.getProcessMemoryInfo(pid)` | 本进程 PSS（系统口径） |
+
+### 7.4 去抖算法：Threshold
+
+`Threshold.check` 是「连续 N 次超阈值才告警」的去抖核心。真实实现比"简单计数"多一个**最小采样间隔**（之前文档的简化版漏了这点）：
+
+```kotlin
+internal data class Threshold(
+    private val size: Long,
+    private val checkTimes: Int = 3,
+    private val checkInterval: Long = 0,   // 两次采样最小间隔
+) {
+    private var check = 0
+    private var lastCheckTime = 0L
+
+    internal fun check(size: Long, cb: () -> Unit): Boolean {
+        val current = System.currentTimeMillis()
+        val lastCheckToNow = current - lastCheckTime
+        lastCheckTime = current
+        val over = size > this.size
+        if (over && lastCheckToNow > checkInterval && check < checkTimes && ++check == checkTimes) {
+            cb.invoke()   // 连续 checkTimes 次超阈值 → 才回调
+        } else if (!over && lastCheckToNow > checkInterval && check < checkTimes) {
+            check = 0     // 回落 → 清零
+        }
+        return over && lastCheckToNow > checkInterval
+    }
+}
+```
+
+三个机制：
+
+| 机制 | 作用 |
+| --- | --- |
+| `checkTimes` | 连续 N 次超阈值才算，瞬时抖动不告警 |
+| `checkInterval` | 两次采样间隔小于它时**不累加**，防止高频采样把"瞬间超"误判成"持续超" |
+| 回落清零 | 一旦低于阈值，计数归零，重新累计 |
+
+为什么 amsPss 专门设了 5 分钟间隔？看配置：
+
+```kotlin
+internal val amsPssThresholdK =
+    amsPssThresholdK.asThreshold(checkTimes, TimeUnit.MINUTES.toMillis(5))  // 5min 最小间隔
+internal val debugPssThresholdK = debugPssThresholdK.asThreshold(checkTimes) // 无间隔
+```
+
+因为 AMS 的 PSS 数据本身有**采样缓存/延迟**（不是实时值），短时间连读几次可能读到同一个旧值，导致"假连续"。加 5 分钟间隔，确保每次累加的都是"相隔足够久的新采样"，去抖更真实。
+
+### 7.5 多进程求和：AppBgSumPssMonitor
+
+只在 supervisor 进程执行，把本应用**所有进程**（含子进程）的 PSS 加起来判断整体内存：
+
+```kotlin
+private fun check() {
+    val amsMemInfos   = MemInfo.getAllProcessPss()                            // AMS 批量查所有进程 PSS
+    val debugMemInfos = ProcessSupervisor.getAllProcessMemInfo() ?: emptyArray() // IPC 汇总各子进程 debugPss
+    val amsPssSum   = amsMemInfos.sumBy { it.amsPssInfo!!.totalPssK }
+    val debugPssSum = debugMemInfos.filter { it.processInfo != null && it.debugPssInfo != null }
+        .sumBy { it.debugPssInfo!!.totalPssK }
+    configs.forEach { config ->
+        val extraPssInfo = config.extraPssFactory()   // 补充额外进程（如 isolate）
+        val extraPssSum  = extraPssInfo.sumBy { it.amsPssInfo!!.totalPssK }
+        val over = arrayOf(
+            "amsPss"   to config.amsPssThresholdKB.check((amsPssSum + extraPssSum).toLong()) { shouldCallback = true },
+            "debugPss" to config.debugPssThresholdKB.check((debugPssSum + extraPssSum).toLong()) { shouldCallback = true }
+        ).any { it.second }
+        if (over && shouldCallback) config.callback.invoke(amsPssSum + extraPssSum, debugPssSum + extraPssSum, ...)
+    }
+}
+```
+
+两条采集链路对比：
+
+| 链路 | 方法 | 原理 |
+| --- | --- | --- |
+| amsPss 求和 | `MemInfo.getAllProcessPss()` | `runningAppProcesses` 过滤出本 uid、本包名前缀的进程 → `ActivityManager.getProcessMemoryInfo(pidArray)` 批量查 |
+| debugPss 求和 | `ProcessSupervisor.getAllProcessMemInfo()` | supervisor 通过 **IPC** 让每个子进程自己采 `Debug.getMemoryInfo()`，再汇总回传 |
+
+`extraPssFactory` 是预留口（默认 `{ emptyArray() }`），用于把 AMS 查不到的特殊进程（如 `isolate` 隔离进程）的 PSS 手动补进来。默认两个阈值都是 `Long.MAX_VALUE`（不告警），需要业务方按自己 App 的多进程内存预算自定义。
+
+### 7.6 系统 trim 转发：TrimMemoryNotifier
+
+默认 `enable = false`。开启后，它把系统的内存紧张信号**转发**给注册的回调，并**主动触发一次 GC**：
+
+```kotlin
+private fun ArrayList<TrimCallback>.systemTrim(level: Int) {
+    copy.forEach { it.systemTrim(level) }
+    Runtime.getRuntime().gc()   // 系统告急 → 主动释放一波
+}
+```
+
+- `ComponentCallbacks2.onTrimMemory(level)` / `onLowMemory()` → 转成 `systemTrim(level)`。
+- 分级 `TrimTask`：`ProcessStagedBg` / `ProcessDeepBg` / `AppStagedBg` / `AppDeepBg`，进入相应后台阶段延迟 `delayMillis`（默认 1 分钟）后触发 `backgroundTrim()`。
+- 带**频率限制**：`lastTrimTimeMillis` + `trimCounter`（最多 10 次），避免被系统高频 trim 反复打。
+
+> 与 resource-canary 定位互补：一个回答「**哪个 Activity 泄漏了、引用链是什么**」，一个回答「**这个进程/应用内存是不是快爆了**」。两者都只在后台低频采样，符合线上可用的原则。
 
 ---
 
@@ -683,6 +850,8 @@ Issue 类型（`SharePluginInfo.IssueType`）覆盖了全链路各环节：
 ## 附：高频速记
 
 - **两大模块**：`matrix-resource-canary`（泄漏检测，主体）+ `matrix-memory-canary`（用量监控）。
+- **用量监控三采集器**：`ProcessBgMemoryMonitor`（每进程，java/native/debugPss/amsPss 四维）+ `AppBgSumPssMonitor`（仅 supervisor，多进程 PSS 求和）+ `TrimMemoryNotifier`（默认关，转发系统 trim + 主动 GC）。
+- **内存指标**：VSS≥RSS≥PSS≥USS，LMK 看 PSS；Java 堆（`Runtime.totalMemory-freeMemory`）vs Native 堆（`Debug.getNativeHeapAllocatedSize`）；debugPss 自诊断、amsPss 对齐系统口径。
 - **判定泄漏**：`ActivityRefWatcher` 用 `WeakReference` 指向销毁的 Activity，`triggerGc` 后弱引用仍在 → 疑似泄漏；`Debug.isDebuggerConnected()` 时跳过；默认最多重检测 **10 次**确认。
 - **GC 性能控制（注意 `Runtime.gc()` 是全局 STW）**：低敏感时机（销毁后 2s / 后台）+ 独立 `HandlerThread` 调度 + 限频（前台 1min/后台 20min 扫描，NO_DUMP 两次 GC ≥ 30s）；真正秒级卡顿是 `dumpHprofData`，由 fork dump 解决。
 - **上报去重 + 省电**：`FilePublisher` 按 Activity 类名去重、24h 过期、SP 持久化；队列空时 `wait()` 休眠、销毁时 `notifyAll()` 唤醒。
