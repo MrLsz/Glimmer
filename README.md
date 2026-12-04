@@ -29,7 +29,8 @@ Glimmer/
 │   │   ├── runtime/        # 语言与运行时
 │   │   ├── foundation/     # 系统底层机制
 │   │   ├── uikit/          # UIKit 框架
-│   │   └── startup/        # 启动与构建
+│   │   ├── startup/        # 启动与构建
+│   │   └── matrix/         # Matrix APM 源码分析
 │   │  【HarmonyOS 开发体系】
 │   ├── mobile/harmonyos/   # ArkTS / ArkUI / Ability
 │   │  【通用】
@@ -218,6 +219,12 @@ Glimmer/
 | 2 | [import背后的机制要点](notes/mobile/ios/startup/02-import详解.md) | OC查找机制、Header Map、Clang Modules、Swift模块系统、混编操作 |
 | 3 | [Mach-O文件格式](notes/mobile/ios/startup/03-Mach-O文件格式分析.md) | Mach-O 格式、Segment/Section、静态与动态库、Rebase/Bind、dyld 装载 |
 | 4 | [Framework详解](notes/mobile/ios/runtime/09-Framework详解.md) | 目录结构与Umbrella/Module、静态 / 动态与LTO、链接加载dyld、CocoaPods |
+
+##### Matrix APM 源码分析
+
+| 序号 | 文件 | 说明 |
+| :---: | ---- | ---- |
+| 1 | [Matrix卡顿监控方案](notes/mobile/ios/matrix/01-Matrix卡顿监控方案.md) | RunLoop看门狗+持续采样、point stack/call tree、CPU高占用定位、退火过滤、FPS监控 |
 
 ### HarmonyOS 开发体系
 
