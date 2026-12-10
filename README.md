@@ -225,6 +225,7 @@ Glimmer/
 | 序号 | 文件 | 说明 |
 | :---: | ---- | ---- |
 | 1 | [Matrix卡顿监控方案](notes/mobile/ios/matrix/01-Matrix卡顿监控方案.md) | RunLoop看门狗+持续采样、point stack/call tree、CPU高占用定位、退火过滤、FPS监控 |
+| 2 | [Matrix内存监控方案](notes/mobile/ios/matrix/02-Matrix内存监控方案.md) | malloc_logger全量分配追踪、两级哈希存活对象表、栈前缀共享去重、NSObject hook分类、FOOM检测与上报 |
 
 ### HarmonyOS 开发体系
 
